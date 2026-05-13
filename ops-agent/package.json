@@ -5,10 +5,10 @@
   "description": "HiveOps — Enterprise AI incident resolution",
   "scripts": {
     "dev": "concurrently -n backend,frontend -c blue,green \"npm run dev:backend\" \"npm run dev:frontend\"",
-    "dev:backend": "cd backend && .venv\\Scripts\\uvicorn app.main:app --reload --port 8000",
+    "dev:backend": "cd backend && (test -x .venv/bin/uvicorn && .venv/bin/uvicorn app.main:app --reload --port 8000 || .venv\\Scripts\\uvicorn app.main:app --reload --port 8000)",
     "dev:frontend": "cd frontend && npx vite --port 5173",
     "build": "cd frontend && npm run build",
-    "install:all": "cd frontend && npm install && cd ../backend && python -m venv .venv && .venv/Scripts/pip install -r requirements.txt"
+    "install:all": "cd frontend && npm install && cd ../backend && (python3 -m venv .venv || python -m venv .venv) && (test -x .venv/bin/pip && .venv/bin/pip install -r requirements.txt openai || .venv/Scripts/pip install -r requirements.txt openai)"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"

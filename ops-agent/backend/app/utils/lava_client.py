@@ -1,18 +1,33 @@
+"""LLM gateway — routes all agent calls through Subconscious (OpenAI-compatible).
+
+Public surface (chat / chat_json / chat_with_tools / _extract_text) is unchanged
+from the original Lava client so callers don't need to be touched. Internally
+this now speaks OpenAI's API to https://api.subconscious.dev/v1.
+
+Subconscious auth uses `Authorization: Api-Key <key>` rather than `Bearer <key>`,
+which we install via the OpenAI client's default_headers (mirrors the pattern in
+natoma-subconscious-starter/python/src/model.py).
+"""
 import time
 import json
-import httpx
+from openai import AsyncOpenAI
 from tenacity import retry, stop_after_attempt, wait_fixed, retry_if_exception_type
+from openai import APIError
 from app.config import settings
 from app.utils.logger import get_logger
 
 logger = get_logger("lava_client")
 
+# Three named slots kept for backwards-compat with `model_tier` callers.
+# Subconscious currently exposes one model; all tiers resolve to the same id.
 MODEL_TIERS = {
-    "fast":    settings.lava_fast_model,
-    "default": settings.lava_default_model,
-    "strong":  settings.lava_strong_model,
+    "fast":    settings.subconscious_model,
+    "default": settings.subconscious_model,
+    "strong":  settings.subconscious_model,
 }
 
+# Tool definitions are kept in the original Anthropic shape for reference but
+# are translated to OpenAI function-tool format on the fly when used.
 TOOL_DEFINITIONS = [
     {
         "name": "search_logs",
@@ -91,21 +106,39 @@ TOOL_DEFINITIONS = [
 ]
 
 
+def _to_openai_tools(tools: list[dict]) -> list[dict]:
+    """Translate Anthropic-style tool defs to OpenAI function-tool format."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t.get("description", ""),
+                "parameters": t.get("input_schema", {"type": "object"}),
+            },
+        }
+        for t in tools
+    ]
+
+
 class LavaClient:
-    """Singleton LLM gateway — all agent calls route through here."""
+    """Singleton LLM gateway — Subconscious-backed, OpenAI-shaped under the hood."""
 
     def __init__(self) -> None:
-        self.base_url = settings.lava_base_url.rstrip("/")
-        self.api_key  = settings.lava_api_key
-        self.headers  = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type":  "application/json",
-        }
+        self.api_key = settings.subconscious_api_key
+        self.base_url = settings.subconscious_base_url
+        # Subconscious authenticates with `Api-Key <token>`, not `Bearer <token>`.
+        # The OpenAI SDK still needs a non-empty api_key string; our header wins.
+        self._client = AsyncOpenAI(
+            api_key=self.api_key or "not-used",
+            base_url=self.base_url,
+            default_headers={"Authorization": f"Api-Key {self.api_key}"},
+        )
 
     @retry(
         stop=stop_after_attempt(2),
         wait=wait_fixed(2),
-        retry=retry_if_exception_type(httpx.HTTPStatusError),
+        retry=retry_if_exception_type(APIError),
     )
     async def chat(
         self,
@@ -116,39 +149,31 @@ class LavaClient:
         metadata: dict | None = None,
         max_tokens: int = 2000,
     ) -> dict:
-        """Core LLM call through Lava. Returns full response dict."""
+        """Core LLM call. Returns the OpenAI ChatCompletion as a plain dict."""
         model = MODEL_TIERS.get(model_tier, MODEL_TIERS["default"])
         start = time.monotonic()
 
-        payload: dict = {
-            "model":      model,
+        oai_messages = [{"role": "system", "content": system_prompt}, *messages]
+
+        kwargs: dict = {
+            "model": model,
             "max_tokens": max_tokens,
-            "system":     system_prompt,
-            "messages":   messages,
+            "messages": oai_messages,
+            # Mirror the starter: disable internal thinking step by default.
+            "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
         }
         if tools:
-            payload["tools"] = tools
+            kwargs["tools"] = _to_openai_tools(tools)
 
-        headers = dict(self.headers)
-        if metadata:
-            headers["X-HiveOps-Incident"] = metadata.get("incident_id", "")
-            headers["X-HiveOps-Agent"]    = metadata.get("agent_name", "")
-
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
-                f"{self.base_url}/messages",
-                json=payload,
-                headers=headers,
-            )
-            resp.raise_for_status()
-            result = resp.json()
+        resp = await self._client.chat.completions.create(**kwargs)
+        result = resp.model_dump()
 
         latency_ms = int((time.monotonic() - start) * 1000)
-        tokens = result.get("usage", {}).get("input_tokens", 0) + \
-                 result.get("usage", {}).get("output_tokens", 0)
+        usage = result.get("usage") or {}
+        tokens = (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
 
         logger.info(
-            f"lava_call model={model} "
+            f"subconscious_call model={model} "
             f"agent={metadata.get('agent_name','?') if metadata else '?'} "
             f"tokens={tokens} latency_ms={latency_ms}"
         )
@@ -162,7 +187,7 @@ class LavaClient:
         metadata: dict | None = None,
         max_tokens: int = 1500,
     ) -> dict:
-        """Call Lava and parse response as strict JSON."""
+        """Call the LLM and parse the reply as strict JSON."""
         json_instruction = (
             "\n\nIMPORTANT: Respond with valid JSON only. "
             "No markdown fences, no preamble, no explanation."
@@ -177,17 +202,17 @@ class LavaClient:
 
         raw = self._extract_text(resp)
         try:
-            return json.loads(raw)
+            return json.loads(_strip_json_fence(raw))
         except json.JSONDecodeError:
-            logger.warning("JSON parse failed, escalating to strong model")
+            logger.warning("JSON parse failed, retrying once")
             resp2 = await self.chat(
                 system_prompt + json_instruction,
                 messages,
-                model_tier="strong",
+                model_tier=model_tier,
                 metadata=metadata,
                 max_tokens=max_tokens,
             )
-            return json.loads(self._extract_text(resp2))
+            return json.loads(_strip_json_fence(self._extract_text(resp2)))
 
     async def chat_with_tools(
         self,
@@ -196,7 +221,11 @@ class LavaClient:
         model_tier: str = "default",
         metadata: dict | None = None,
     ) -> tuple[str | None, list[dict]]:
-        """Call Lava with tool definitions. Returns (text, tool_use_blocks)."""
+        """Call the LLM with tool definitions. Returns (text, tool_use_blocks).
+
+        Tool-use blocks are reshaped to match the previous Anthropic format
+        used by callers: {"type": "tool_use", "id", "name", "input": {...}}.
+        """
         resp = await self.chat(
             system_prompt,
             messages,
@@ -204,18 +233,45 @@ class LavaClient:
             tools=TOOL_DEFINITIONS,
             metadata=metadata,
         )
-        content = resp.get("content", [])
-        text_blocks = [b["text"] for b in content if b.get("type") == "text"]
-        tool_blocks = [b for b in content if b.get("type") == "tool_use"]
-        return (text_blocks[0] if text_blocks else None, tool_blocks)
+        choice = (resp.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        text = msg.get("content")
+
+        tool_blocks = []
+        for tc in (msg.get("tool_calls") or []):
+            fn = tc.get("function") or {}
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            tool_blocks.append({
+                "type":  "tool_use",
+                "id":    tc.get("id"),
+                "name":  fn.get("name"),
+                "input": args,
+            })
+        return (text, tool_blocks)
 
     def _extract_text(self, resp: dict) -> str:
-        """Pull text content from a Lava/Anthropic-style response."""
-        content = resp.get("content", [])
-        for block in content:
-            if block.get("type") == "text":
-                return block["text"].strip()
-        return ""
+        """Pull text content from an OpenAI ChatCompletion dict."""
+        choices = resp.get("choices") or []
+        if not choices:
+            return ""
+        msg = choices[0].get("message") or {}
+        return (msg.get("content") or "").strip()
+
+
+def _strip_json_fence(raw: str) -> str:
+    """Subconscious occasionally wraps JSON in ```json ... ``` despite instructions."""
+    s = raw.strip()
+    if s.startswith("```"):
+        lines = s.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].startswith("```"):
+            lines = lines[:-1]
+        s = "\n".join(lines).strip()
+    return s
 
 
 # Singleton — import lava_client everywhere, never re-instantiate

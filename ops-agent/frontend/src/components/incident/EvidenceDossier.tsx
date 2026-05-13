@@ -106,9 +106,14 @@ function DiffPanel({ diffOutput }: { diffOutput: string }) {
 
   return (
     <div style={{ padding: '0 20px 16px' }}>
-      <h4 style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-muted)', marginBottom: 8 }}>
-        Proposed Changes
-      </h4>
+      <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: 8 }}>
+        <h4 style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
+          Proposed Code Changes
+        </h4>
+        <span style={{ fontSize: 11, color: 'var(--text-faint)', fontFamily: 'var(--font-mono)' }}>
+          Approve below to apply →
+        </span>
+      </div>
       <div style={{
         background: 'var(--elevated)', borderRadius: 8, padding: 12, overflow: 'auto',
         fontFamily: 'var(--font-mono)', fontSize: 12, lineHeight: 1.6,
@@ -409,7 +414,9 @@ function ApprovalBar({ isApproving, notesOpen, notesText, notesAction, onApprove
 
 // ─── Main EvidenceDossier ────────────────────────────────────────────
 export function EvidenceDossier({ evidence, onApprove, onReject, onRevise }: EvidenceDossierProps) {
-  const [disclosureLevel, setDisclosureLevel] = useState(0)
+  // Open to "details visible" by default so the proposed code diff + Approve bar
+  // are on screen the instant the dossier appears. Judges shouldn't have to hunt.
+  const [disclosureLevel, setDisclosureLevel] = useState(1)
   const [notesOpen, setNotesOpen] = useState(false)
   const [notesText, setNotesText] = useState('')
   const [notesAction, setNotesAction] = useState<'reject' | 'revise' | null>(null)

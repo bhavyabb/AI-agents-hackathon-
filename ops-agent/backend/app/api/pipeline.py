@@ -12,6 +12,7 @@ from app.agents.verification_agent import VerificationAgent
 from app.agents.reviewer_summary_agent import ReviewerSummaryAgent
 from app.memory.memory_loader import memory_loader
 from app.sandbox.sandbox_runner import sandbox_runner
+from app.natoma_actions import create_linear_ticket, post_slack_message
 from app.schemas import (
     IncidentRead, IncidentStatus, SubTicketStatus, AgentType,
 )
@@ -89,20 +90,29 @@ def _log_agent_step(incident_id: str, sub_ticket_id: str | None, agent_type: str
 
 
 async def run_pipeline_mock(incident_id: str) -> None:
-    """Execute the full pipeline with mock agent results (no LLM calls).
-    This is the demo path — produces realistic data without needing Lava API keys."""
+    """Execute the full pipeline with realistic agent pacing for the demo.
+
+    Each agent's running → completed transition is held for ~1.5s so the UI
+    has time to render the amber glow → green check animation. Total pipeline
+    runtime ≈ 8s end-to-end. Override via PIPELINE_DEMO_TEMPO env var (default 1.0).
+    """
+    import os
+    tempo = float(os.environ.get("PIPELINE_DEMO_TEMPO", "1.0"))
+    PHASE = 1.5 * tempo   # gap between create→complete for each agent
+
     inc = incidents_store.get(incident_id)
     if not inc:
         logger.warning(f"pipeline: incident {incident_id} not found")
         return
 
-    logger.info(f"pipeline START incident={incident_id}")
+    logger.info(f"pipeline START incident={incident_id} tempo={tempo}")
     metadata = {"incident_id": incident_id}
 
     # ── Phase 1: Triage ─────────────────────────────────────
     inc["status"] = "triage"
     st_triage = _create_sub_ticket(incident_id, "triage", "Classify incident severity and domain")
     _update_sub_ticket(st_triage["sub_ticket_id"], "running")
+    await asyncio.sleep(PHASE)  # let the amber glow render
 
     # Get memory stage 1
     stage1 = await memory_loader.load_stage_1({
@@ -127,7 +137,7 @@ async def run_pipeline_mock(incident_id: str) -> None:
         triage_result["confidence"])
     _log_agent_step(incident_id, st_triage["sub_ticket_id"], "triage", "classify_severity",
         f"{triage_result['severity']} confirmed. causal_sig: {triage_result['causal_sig']}", 312)
-    await asyncio.sleep(0.1)  # simulate processing
+    await asyncio.sleep(PHASE * 0.4)  # brief beat before next phase
 
     # ── Phase 2: Root Cause Analysis ─────────────────────────
     inc["status"] = "investigating"
@@ -138,6 +148,7 @@ async def run_pipeline_mock(incident_id: str) -> None:
     _update_sub_ticket(st_blast["sub_ticket_id"], "running")
 
     st_synth = _create_sub_ticket(incident_id, "root_cause", "Root cause hypothesis synthesis")
+    await asyncio.sleep(PHASE)  # let the 3 sub-tasks be visibly running
 
     # Get memory stage 2 for top match
     stage2 = await memory_loader.load_stage_2(stage1[0]["original_id"] if stage1 else "")
@@ -157,20 +168,24 @@ async def run_pipeline_mock(incident_id: str) -> None:
         f"ConnectionPoolExhausted detected - 1,847 errors in 8 min", 0.84)
     _log_agent_step(incident_id, st_rca["sub_ticket_id"], "root_cause", "scan_logs",
         "ConnectionPoolExhausted: 1847 occurrences. First seen 14:22:03.", 891)
+    await asyncio.sleep(PHASE * 0.5)
 
     _update_sub_ticket(st_blast["sub_ticket_id"], "completed",
         "order-service + checkout-api cascading. 14 downstream services at risk.", 0.87)
     _log_agent_step(incident_id, st_blast["sub_ticket_id"], "root_cause", "blast_radius",
         "14 downstream services affected via service mesh.", 445)
+    await asyncio.sleep(PHASE * 0.5)
 
     _update_sub_ticket(st_synth["sub_ticket_id"], "running")
+    await asyncio.sleep(PHASE * 0.6)
     _update_sub_ticket(st_synth["sub_ticket_id"], "completed",
         rca_result["root_cause"], rca_result["confidence"])
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(PHASE * 0.4)
 
     # ── Phase 3: Remediation ─────────────────────────────────
     st_rem = _create_sub_ticket(incident_id, "remediation", "Select remediation playbook")
     _update_sub_ticket(st_rem["sub_ticket_id"], "running")
+    await asyncio.sleep(PHASE)
 
     playbook = await memory_loader.get_matching_playbook({"causal_sig": triage_result["causal_sig"]})
 
@@ -193,11 +208,12 @@ async def run_pipeline_mock(incident_id: str) -> None:
         rem_result["confidence"])
     _log_agent_step(incident_id, st_rem["sub_ticket_id"], "remediation", "select_playbook",
         f"Matched playbook {rem_result['playbook_id']}. Confidence {rem_result['confidence']*100:.0f}%.", 423)
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(PHASE * 0.4)
 
     # ── Phase 4: Verification (sandbox) ──────────────────────
     st_ver = _create_sub_ticket(incident_id, "verification", "Execute fix in sandbox, collect metrics")
     _update_sub_ticket(st_ver["sub_ticket_id"], "running")
+    await asyncio.sleep(PHASE)
 
     sandbox_result = await sandbox_runner.run_action({
         "action_type": rem_result["action_type"],
@@ -220,10 +236,63 @@ async def run_pipeline_mock(incident_id: str) -> None:
         ver_result["summary"], 1.0)
     _log_agent_step(incident_id, st_ver["sub_ticket_id"], "verification", "sandbox_run",
         f"Sandbox {sandbox_result['health_check']}. 0 errors in 60s.", 201)
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(PHASE * 0.4)
 
-    # ── Phase 5: Reviewer summary → awaiting_approval ────────
+    # ── Phase 5: Reviewer summary + side effects ─────────────
     inc["status"] = "awaiting_approval"
+    st_sum = _create_sub_ticket(incident_id, "reviewer_summary", "Assemble dossier, file ticket, notify Slack")
+    _update_sub_ticket(st_sum["sub_ticket_id"], "running")
+    await asyncio.sleep(PHASE * 0.5)
+
+    # ── Side-effects via Natoma MCPs (Linear + Slack) ────────
+    # Both are no-ops when the matching MCP isn't configured in .env.
+    ticket = await create_linear_ticket(
+        incident_id=incident_id,
+        title=f"[{inc['severity']}] {inc['title']}",
+        description=(
+            f"Service: {inc['service']}\n"
+            f"Root cause: {rca_result['root_cause']}\n"
+            f"Proposed fix: {rem_result['proposed_fix']}\n"
+            f"Action: {rem_result['action_type']} (risk: {rem_result['risk_level']})\n"
+            f"Sandbox verification: {ver_result['summary']}"
+        ),
+    )
+
+    import os as _os
+    # Where to point the Slack "Approve" link.
+    # Default to the demo laptop's loopback URL. Use 127.0.0.1 (not "localhost")
+    # to dodge any HSTS-pinned redirect that forces HTTPS on the literal hostname
+    # "localhost" in the user's browser — that triggers ERR_SSL_PROTOCOL_ERROR
+    # because Vite only speaks HTTP. Set HIVEOPS_PUBLIC_URL in .env to a
+    # Cloudflare Tunnel / ngrok URL when demoing from a phone or another laptop.
+    approval_base = _os.environ.get("HIVEOPS_PUBLIC_URL", "http://127.0.0.1:5173")
+    approval_link = f"{approval_base.rstrip('/')}/incident/{incident_id}"
+    is_local = "127.0.0.1" in approval_base or "localhost" in approval_base
+
+    # When approval_link points at loopback, Slack's server-side link unfurler
+    # can't reach it and renders a "site can't be reached" preview card under
+    # the message — but the link itself works when clicked from the demo
+    # laptop. We surface the URL as plain text (not <url|label> markdown) so
+    # Slack is less aggressive about unfurling and rewriting it.
+    if is_local:
+        approval_block = (
+            f"\n\n:white_check_mark: *Approve in HiveOps →* {approval_link}\n"
+            f"_(open on the demo laptop — Slack can't preview loopback URLs, but the link is valid)_"
+        )
+    else:
+        approval_block = f"\n\n:white_check_mark: <{approval_link}|*Approve in HiveOps →*>"
+
+    slack_post = await post_slack_message(
+        text=(
+            f":bee: *HiveOps incident {incident_id}* — {inc['title']}\n"
+            f"• Service: `{inc['service']}` ({inc['severity']})\n"
+            f"• Root cause: {rca_result['root_cause']}\n"
+            f"• Proposed fix: {rem_result['proposed_fix']}\n"
+            f"• Sandbox: {ver_result['verdict']}"
+            + (f"\n• Linear: {ticket.get('ticket_url')}" if ticket.get('ticket_url') else "")
+            + approval_block
+        ),
+    )
 
     # Store pipeline results for evidence assembly
     pipeline_results[incident_id] = {
@@ -234,10 +303,31 @@ async def run_pipeline_mock(incident_id: str) -> None:
         "sandbox_result": sandbox_result,
         "similar_incidents": stage1,
         "playbook": playbook,
+        "linear_ticket": ticket,
+        "slack_post":    slack_post,
     }
 
-    _log_agent_step(incident_id, None, "reviewer_summary", "assemble_dossier",
+    _log_agent_step(incident_id, st_sum["sub_ticket_id"], "reviewer_summary", "assemble_dossier",
         f"Evidence dossier assembled. Recommendation: approve. Confidence: {rca_result['confidence']*100:.0f}%.", 520)
+
+    if ticket.get("ticket_url"):
+        _log_agent_step(incident_id, st_sum["sub_ticket_id"], "reviewer_summary", "linear_ticket",
+            f"Linear ticket filed: {ticket['ticket_url']}", 0)
+    elif ticket.get("skipped"):
+        logger.info(f"linear ticket skipped: {ticket['reason']}")
+
+    if not slack_post.get("skipped"):
+        _log_agent_step(incident_id, st_sum["sub_ticket_id"], "reviewer_summary", "slack_notify",
+            f"Posted to {slack_post.get('channel')}", 0)
+
+    # Mark the reviewer-summary card complete with a meaningful summary
+    summary_text = (
+        f"Dossier ready. "
+        + (f"Linear: {ticket['ticket_id']}. " if ticket.get('ticket_id') else "")
+        + (f"Slack: posted to #{slack_post.get('channel')}. " if not slack_post.get('skipped') else "")
+        + "Awaiting approval."
+    )
+    _update_sub_ticket(st_sum["sub_ticket_id"], "completed", summary_text, rca_result["confidence"])
 
     logger.info(f"pipeline COMPLETE incident={incident_id} status=awaiting_approval")
 
@@ -283,4 +373,6 @@ def get_evidence_package(incident_id: str) -> dict | None:
         } if sandbox else None,
         "agent_logs": [l for l in agent_logs_store if l["incident_id"] == incident_id],
         "playbook": playbook,
+        "linear_ticket": pr.get("linear_ticket"),
+        "slack_post":    pr.get("slack_post"),
     }

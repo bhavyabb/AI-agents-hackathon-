@@ -1,8 +1,26 @@
-"""Mocked tool execution layer — realistic data without real infrastructure."""
+"""Tool execution layer.
+
+Most tools are still mocked for the hackathon demo. `get_recent_deployments`
+is wired to Natoma's GitHub MCP when NATOMA_MCP_GITHUB_URL/KEY are set in .env;
+otherwise it falls back to the mocked shape so the demo still runs offline.
+"""
 from datetime import datetime, timedelta
+from app.config import settings
+from app.natoma_mcp import NatomaMCP, NatomaUnavailable, NatomaMCPError, extract_json
 from app.utils.logger import get_logger
 
 logger = get_logger("tool_executor")
+
+# Repo queried by the GitHub MCP for "recent deployments" evidence. The repo
+# has real commit history so the dossier carries real authors/messages.
+GITHUB_DEMO_REPO_OWNER = "aumghelani"
+GITHUB_DEMO_REPO_NAME  = "HiveOps-NatomaSub"
+
+_github_mcp = NatomaMCP(
+    url=settings.natoma_mcp_github_url,
+    key=settings.natoma_mcp_github_key,
+    name="github",
+)
 
 
 async def execute_tool(tool_name: str, tool_input: dict) -> dict:
@@ -43,28 +61,122 @@ async def _search_logs(params: dict) -> dict:
     }
 
 
+# Contract — every code path below must return this shape so the Root Cause
+# agent's prompt builder doesn't change:
+#   {
+#     "service": str,
+#     "deployments": [
+#       {
+#         "version":     str,           # short sha or tag
+#         "deployed_at": ISO8601 str,
+#         "deployed_by": str,           # author name or login
+#         "commit":      str,           # short sha
+#         "changes":     [str, ...],    # 1+ bullet-style change descriptions
+#       },
+#       ...
+#     ]
+#   }
+
+
+_MOCK_DEPLOYMENTS_FALLBACK = lambda service, limit: {
+    "service": service,
+    "deployments": [
+        {
+            "version": "v2.3.1",
+            "deployed_at": (datetime.utcnow() - timedelta(minutes=75)).isoformat(),
+            "deployed_by": "ci-bot",
+            "commit": "a1b2c3d",
+            "changes": ["Updated async checkout handler", "Reduced DB connection pool_size to 5"],
+        },
+        {
+            "version": "v2.3.0",
+            "deployed_at": (datetime.utcnow() - timedelta(hours=26)).isoformat(),
+            "deployed_by": "ci-bot",
+            "commit": "f4e5d6c",
+            "changes": ["Performance improvements", "Dependency updates"],
+        },
+    ][:limit],
+}
+
+
 async def _get_recent_deployments(params: dict) -> dict:
     service = params.get("service", "unknown-service")
-    now = datetime.utcnow()
-    return {
-        "service": service,
-        "deployments": [
-            {
-                "version": "v2.3.1",
-                "deployed_at": (now - timedelta(minutes=75)).isoformat(),
-                "deployed_by": "ci-bot",
-                "commit": "a1b2c3d",
-                "changes": ["Updated async checkout handler", "Reduced DB connection pool_size to 5"],
-            },
-            {
-                "version": "v2.3.0",
-                "deployed_at": (now - timedelta(hours=26)).isoformat(),
-                "deployed_by": "ci-bot",
-                "commit": "f4e5d6c",
-                "changes": ["Performance improvements", "Dependency updates"],
-            },
-        ][:params.get("limit", 5)],
-    }
+    limit   = params.get("limit", 5)
+
+    if not _github_mcp.configured:
+        logger.info("get_recent_deployments: github MCP not configured, using mock")
+        return _MOCK_DEPLOYMENTS_FALLBACK(service, limit)
+
+    # Try a couple of tool-name candidates — different MCP versions expose
+    # commit listing under different names.
+    candidates = [
+        ("list_commits", {
+            "owner":   GITHUB_DEMO_REPO_OWNER,
+            "repo":    GITHUB_DEMO_REPO_NAME,
+            "perPage": limit,
+        }),
+        ("search_commits", {
+            "q":       f"repo:{GITHUB_DEMO_REPO_OWNER}/{GITHUB_DEMO_REPO_NAME}",
+            "perPage": limit,
+        }),
+    ]
+    last_err: Exception | None = None
+    for tool_name, args in candidates:
+        try:
+            raw = await _github_mcp.call_tool(tool_name, args)
+            commits = extract_json(raw)
+            normalized = _normalize_github_commits(commits, limit)
+            if normalized:
+                return {"service": service, "deployments": normalized}
+        except (NatomaUnavailable, NatomaMCPError) as e:
+            last_err = e
+            logger.warning(f"github MCP {tool_name} failed: {e}")
+        except Exception as e:
+            last_err = e
+            logger.warning(f"github MCP {tool_name} error: {e}")
+
+    logger.warning(f"github MCP unusable ({last_err}); falling back to mock")
+    return _MOCK_DEPLOYMENTS_FALLBACK(service, limit)
+
+
+def _normalize_github_commits(payload, limit: int) -> list[dict]:
+    """Map a GitHub commit list (various MCP response shapes) to the contract."""
+    if payload is None:
+        return []
+
+    # MCP may return: a bare list, or {"items": [...]}, or {"commits": [...]}
+    if isinstance(payload, dict):
+        items = payload.get("items") or payload.get("commits") or payload.get("data") or []
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        return []
+
+    out = []
+    for c in items[:limit]:
+        commit = c.get("commit") or {}
+        author = commit.get("author") or c.get("author") or {}
+        sha = c.get("sha") or c.get("oid") or ""
+        message = commit.get("message") or c.get("message") or ""
+        first_line = message.splitlines()[0] if message else ""
+        deployed_at = (
+            author.get("date")
+            or commit.get("committer", {}).get("date")
+            or datetime.utcnow().isoformat()
+        )
+        deployed_by = (
+            author.get("name")
+            or (c.get("author") or {}).get("login")
+            or "unknown"
+        )
+        out.append({
+            "version":     sha[:7] if sha else "unknown",
+            "deployed_at": deployed_at,
+            "deployed_by": deployed_by,
+            "commit":      sha[:7] if sha else "",
+            "changes":     [first_line] if first_line else ["(no message)"],
+        })
+    return out
 
 
 async def _get_service_metrics(params: dict) -> dict:
